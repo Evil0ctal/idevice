@@ -91,6 +91,44 @@ fn describe_error(item: &Value) -> String {
     }
 }
 
+/// How long to wait for the first `Escalate` reply before giving up.
+const ESCALATE_FIRST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long to wait for the optional second `Escalate` reply (go-ios sends
+/// one; real iOS 15.8.8 does not).
+const ESCALATE_SECOND_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// True for the expected `CertificateRejected` outcome, whether reported as
+/// the `Status` or inside an `ErrorChain` entry.
+fn is_cert_rejected(reply: &Dictionary) -> bool {
+    if reply.get("Status").and_then(Value::as_string) == Some("CertificateRejected") {
+        return true;
+    }
+    reply
+        .get("ErrorChain")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.as_dictionary().is_some_and(|d| {
+                    d.values()
+                        .filter_map(Value::as_string)
+                        .any(|s| s.contains("CertificateRejected"))
+                })
+            })
+        })
+}
+
+/// Log-safe one-line summary: status and error chain only, no payload data.
+fn summarize_reply(reply: &Dictionary) -> String {
+    let status = reply
+        .get("Status")
+        .and_then(Value::as_string)
+        .unwrap_or("<missing>");
+    match check_status(reply) {
+        Ok(()) => format!("Status={status}"),
+        Err(e) => format!("Status={status} ({e})"),
+    }
+}
+
 fn request(request_type: &str) -> Dictionary {
     let mut d = Dictionary::new();
     d.insert("RequestType".into(), request_type.into());
@@ -249,30 +287,50 @@ impl MCInstallClient {
     /// Unsigned `Escalate` baseline: sends a single zero-byte
     /// `SupervisorCertificate`, matching go-ios's `EscalateUnsupervised`.
     /// See `docs/07-research-phase5-provisioning.md §B` in the outer
-    /// repository for the wire shape and the two-reply caveat.
+    /// repository for the wire shape.
     ///
-    /// The device sends an extra, informational reply before the one that
-    /// actually decides the outcome, so this reads **two** framed replies and
-    /// only the second `Status` matters. The expected `CertificateRejected`
-    /// on that second reply is swallowed — go-ios's own comment is "the
-    /// device always throws a CertificateRejected error here, but it works
-    /// just fine." A caller-imposed timeout (this method has none) maps to
-    /// `IdeviceError::Timeout`/orchestration's own mapping upstream.
+    /// go-ios reads two replies, but a real iOS 15.8.8 device sends only one,
+    /// so the second read is bounded by a short internal timeout: if a second
+    /// reply arrives it decides, otherwise the first one does. The first read
+    /// is also bounded, so this never hangs; no reply at all is an error.
+    /// `Acknowledged` and the expected `CertificateRejected` both yield `Ok`;
+    /// any other outcome is an `Err`.
     pub async fn escalate_unsupervised(&mut self) -> Result<(), IdeviceError> {
+        self.escalate_unsupervised_with(ESCALATE_FIRST_REPLY_TIMEOUT, ESCALATE_SECOND_REPLY_TIMEOUT)
+            .await
+    }
+
+    async fn escalate_unsupervised_with(
+        &mut self,
+        first_timeout: std::time::Duration,
+        second_timeout: std::time::Duration,
+    ) -> Result<(), IdeviceError> {
         let mut req = request("Escalate");
         req.insert("SupervisorCertificate".into(), Value::Data(vec![0]));
         self.send(&req).await?;
 
-        // First reply: discarded. The device sends it before the one that
-        // decides success; it is not meaningful here.
-        let _first = read_message(&mut self.idevice).await?;
+        let first = tokio::time::timeout(first_timeout, read_message(&mut self.idevice))
+            .await
+            .map_err(|_| IdeviceError::Timeout)??;
+        tracing::debug!("MCInstall Escalate reply 1: {}", summarize_reply(&first));
 
-        // Second reply: this is the one that decides the outcome.
-        let second = read_message(&mut self.idevice).await?;
-        match second.get("Status").and_then(Value::as_string) {
-            Some("Acknowledged") | Some("CertificateRejected") => Ok(()),
-            _ => check_status(&second),
+        let decisive = match tokio::time::timeout(second_timeout, read_message(&mut self.idevice))
+            .await
+        {
+            Ok(Ok(second)) => {
+                tracing::debug!("MCInstall Escalate reply 2: {}", summarize_reply(&second));
+                second
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                tracing::debug!("MCInstall Escalate: no second reply; using reply 1");
+                first
+            }
+        };
+        if is_cert_rejected(&decisive) {
+            return Ok(());
         }
+        check_status(&decisive)
     }
 
     /// Signed `Escalate`: sends the real supervisor certificate (DER) and
@@ -542,26 +600,84 @@ mod tests {
         assert!(res.is_err(), "no further bytes expected from client");
     }
 
-    #[tokio::test]
-    async fn escalate_unsupervised_times_out_if_second_reply_absent() {
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(150);
+
+    fn status(s: &str) -> Dictionary {
+        dict(vec![("Status", s.into())])
+    }
+
+    fn hard_error() -> Dictionary {
+        let chain = Value::Array(vec![Value::Dictionary(dict(vec![
+            ("ErrorCode", 4000.into()),
+            ("LocalizedDescription", "Boom".into()),
+        ]))]);
+        dict(vec![("Status", "Error".into()), ("ErrorChain", chain)])
+    }
+
+    async fn run_escalate(replies: Vec<Dictionary>) -> Result<(), IdeviceError> {
         let (client_end, mut server) = tokio::io::duplex(64 * 1024);
-        // Only ONE reply is ever sent; the client's second read must pend
-        // forever, so the caller's own timeout wrapper must fire.
-        script_reply(&mut server, &dict(vec![("Status", "SomeIntermediate".into())])).await;
+        for r in &replies {
+            script_reply(&mut server, r).await;
+        }
         let mut client = MCInstallClient::from_test_stream(client_end);
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            client.escalate_unsupervised(),
+        // Outer guard proves the method never hangs even if the server stays silent.
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.escalate_unsupervised_with(SHORT, SHORT),
         )
-        .await;
-        assert!(result.is_err(), "expected Elapsed, got {result:?}");
-
+        .await
+        .expect("escalate_unsupervised must not hang");
         let (_, req) = read_request(&mut server).await;
         assert_eq!(
             req.get("RequestType").and_then(|v| v.as_string()),
             Some("Escalate")
         );
+        res
+    }
+
+    #[tokio::test]
+    async fn escalate_unsupervised_two_replies_ok() {
+        run_escalate(vec![status("Acknowledged"), status("Acknowledged")])
+            .await
+            .unwrap();
+        run_escalate(vec![status("CertificateRejected"), status("Acknowledged")])
+            .await
+            .unwrap();
+        // Second reply decides: a hard error after an ack is an error.
+        assert!(
+            run_escalate(vec![status("Acknowledged"), hard_error()])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn escalate_unsupervised_single_reply_does_not_hang() {
+        // Real iOS 15.8.8 behaviour: exactly one reply.
+        run_escalate(vec![status("CertificateRejected")]).await.unwrap();
+        run_escalate(vec![status("Acknowledged")]).await.unwrap();
+        // CertificateRejected carried in an ErrorChain is also swallowed.
+        let chain = Value::Array(vec![Value::Dictionary(dict(vec![(
+            "ErrorDomain",
+            "MCInstallErrorDomain".into(),
+        ), ("LocalizedDescription", "CertificateRejected".into())]))]);
+        run_escalate(vec![dict(vec![
+            ("Status", "Error".into()),
+            ("ErrorChain", chain),
+        ])])
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn escalate_unsupervised_hard_error_is_err() {
+        assert!(run_escalate(vec![hard_error()]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn escalate_unsupervised_no_reply_errors_instead_of_hanging() {
+        let err = run_escalate(vec![]).await.unwrap_err();
+        assert!(matches!(err, IdeviceError::Timeout), "{err:?}");
     }
 
     #[cfg(feature = "mcinstall-signed")]
