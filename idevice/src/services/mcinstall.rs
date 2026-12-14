@@ -245,6 +245,86 @@ impl MCInstallClient {
             .and_then(Value::as_boolean)
             .unwrap_or(false))
     }
+
+    /// Unsigned `Escalate` baseline: sends a single zero-byte
+    /// `SupervisorCertificate`, matching go-ios's `EscalateUnsupervised`.
+    /// See `docs/07-research-phase5-provisioning.md §B` in the outer
+    /// repository for the wire shape and the two-reply caveat.
+    ///
+    /// The device sends an extra, informational reply before the one that
+    /// actually decides the outcome, so this reads **two** framed replies and
+    /// only the second `Status` matters. The expected `CertificateRejected`
+    /// on that second reply is swallowed — go-ios's own comment is "the
+    /// device always throws a CertificateRejected error here, but it works
+    /// just fine." A caller-imposed timeout (this method has none) maps to
+    /// `IdeviceError::Timeout`/orchestration's own mapping upstream.
+    pub async fn escalate_unsupervised(&mut self) -> Result<(), IdeviceError> {
+        let mut req = request("Escalate");
+        req.insert("SupervisorCertificate".into(), Value::Data(vec![0]));
+        self.send(&req).await?;
+
+        // First reply: discarded. The device sends it before the one that
+        // decides success; it is not meaningful here.
+        let _first = read_message(&mut self.idevice).await?;
+
+        // Second reply: this is the one that decides the outcome.
+        let second = read_message(&mut self.idevice).await?;
+        match second.get("Status").and_then(Value::as_string) {
+            Some("Acknowledged") | Some("CertificateRejected") => Ok(()),
+            _ => check_status(&second),
+        }
+    }
+
+    /// Signed `Escalate`: sends the real supervisor certificate (DER) and
+    /// returns the device's `Challenge` bytes to be signed (CMS, outside this
+    /// crate — see provision crate Task 7). See
+    /// `docs/07-research-phase5-provisioning.md §B`.
+    #[cfg(feature = "mcinstall-signed")]
+    pub async fn escalate_with_cert(&mut self, cert_der: &[u8]) -> Result<Vec<u8>, IdeviceError> {
+        let mut req = request("Escalate");
+        req.insert(
+            "SupervisorCertificate".into(),
+            Value::Data(cert_der.to_vec()),
+        );
+        let reply = self.call(req).await?;
+        reply
+            .get("Challenge")
+            .and_then(Value::as_data)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| {
+                IdeviceError::UnexpectedResponse("Escalate reply missing Challenge".into())
+            })
+    }
+
+    /// Sends the signed challenge (PKCS#7/CMS, DER) back to the device.
+    /// See `docs/07-research-phase5-provisioning.md §B`.
+    #[cfg(feature = "mcinstall-signed")]
+    pub async fn escalate_response(&mut self, signed_der: &[u8]) -> Result<(), IdeviceError> {
+        let mut req = request("EscalateResponse");
+        req.insert("SignedRequest".into(), Value::Data(signed_der.to_vec()));
+        self.call(req).await.map(|_| ())
+    }
+
+    /// Completes the signed-escalation dance so subsequent `InstallProfileSilent`
+    /// calls succeed. A keybag-less device's error is returned as-is for the
+    /// caller to log/tolerate (not swallowed here) — see
+    /// `docs/07-research-phase5-provisioning.md §B`.
+    #[cfg(feature = "mcinstall-signed")]
+    pub async fn proceed_with_keybag_migration(&mut self) -> Result<(), IdeviceError> {
+        self.call(request("ProceedWithKeybagMigration"))
+            .await
+            .map(|_| ())
+    }
+
+    /// Installs a profile without the on-device tap-through, requires a
+    /// completed `Escalate`/`EscalateResponse`/`ProceedWithKeybagMigration`
+    /// dance. See `docs/07-research-phase5-provisioning.md §B`.
+    #[cfg(feature = "mcinstall-signed")]
+    pub async fn add_profile_silent(&mut self, profile: &[u8]) -> Result<(), IdeviceError> {
+        let mut req = request("InstallProfileSilent");
+        req.insert("Payload".into(), Value::Data(profile.to_vec()));
+        self.call(req).await.map(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +505,108 @@ mod tests {
         script_reply(&mut server, &reply).await;
         let mut client = MCInstallClient::from_test_stream(client_end);
         assert!(client.get_profile_list().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn escalate_unsupervised_sends_zero_byte_cert_and_reads_two_replies() {
+        let (client_end, mut server) = tokio::io::duplex(64 * 1024);
+        // First reply: whatever the device sends initially (ignored per spec).
+        script_reply(&mut server, &dict(vec![("Status", "SomeIntermediate".into())])).await;
+        // Second reply: the one that actually decides the outcome.
+        script_reply(
+            &mut server,
+            &dict(vec![("Status", "CertificateRejected".into())]),
+        )
+        .await;
+        let mut client = MCInstallClient::from_test_stream(client_end);
+        client.escalate_unsupervised().await.unwrap();
+
+        let (_, req) = read_request(&mut server).await;
+        assert_eq!(
+            req.get("RequestType").and_then(|v| v.as_string()),
+            Some("Escalate")
+        );
+        assert_eq!(
+            req.get("SupervisorCertificate").and_then(|v| v.as_data()),
+            Some(&[0u8][..])
+        );
+
+        // Both scripted replies must have been consumed by the client; nothing
+        // left buffered on the server's write side means the duplex drained.
+        let mut probe = [0u8; 1];
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            server.read(&mut probe),
+        )
+        .await;
+        assert!(res.is_err(), "no further bytes expected from client");
+    }
+
+    #[tokio::test]
+    async fn escalate_unsupervised_times_out_if_second_reply_absent() {
+        let (client_end, mut server) = tokio::io::duplex(64 * 1024);
+        // Only ONE reply is ever sent; the client's second read must pend
+        // forever, so the caller's own timeout wrapper must fire.
+        script_reply(&mut server, &dict(vec![("Status", "SomeIntermediate".into())])).await;
+        let mut client = MCInstallClient::from_test_stream(client_end);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.escalate_unsupervised(),
+        )
+        .await;
+        assert!(result.is_err(), "expected Elapsed, got {result:?}");
+
+        let (_, req) = read_request(&mut server).await;
+        assert_eq!(
+            req.get("RequestType").and_then(|v| v.as_string()),
+            Some("Escalate")
+        );
+    }
+
+    #[cfg(feature = "mcinstall-signed")]
+    #[tokio::test]
+    async fn escalate_with_cert_returns_challenge() {
+        let (client_end, mut server) = tokio::io::duplex(64 * 1024);
+        let reply = dict(vec![
+            ("Status", "Acknowledged".into()),
+            ("Challenge", Value::Data(vec![0xAA, 0xBB, 0xCC])),
+        ]);
+        script_reply(&mut server, &reply).await;
+        let mut client = MCInstallClient::from_test_stream(client_end);
+        let cert_der = vec![0x30, 0x82, 0x01, 0x00];
+        let challenge = client.escalate_with_cert(&cert_der).await.unwrap();
+        assert_eq!(challenge, vec![0xAA, 0xBB, 0xCC]);
+
+        let (_, req) = read_request(&mut server).await;
+        assert_eq!(
+            req.get("RequestType").and_then(|v| v.as_string()),
+            Some("Escalate")
+        );
+        assert_eq!(
+            req.get("SupervisorCertificate").and_then(|v| v.as_data()),
+            Some(&cert_der[..])
+        );
+    }
+
+    #[cfg(feature = "mcinstall-signed")]
+    #[tokio::test]
+    async fn escalate_response_frames_signed_request() {
+        let (client_end, mut server) = tokio::io::duplex(64 * 1024);
+        script_reply(&mut server, &ack()).await;
+        let mut client = MCInstallClient::from_test_stream(client_end);
+        let signed_der = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        client.escalate_response(&signed_der).await.unwrap();
+
+        let (_, req) = read_request(&mut server).await;
+        assert_eq!(
+            req.get("RequestType").and_then(|v| v.as_string()),
+            Some("EscalateResponse")
+        );
+        assert_eq!(
+            req.get("SignedRequest").and_then(|v| v.as_data()),
+            Some(&signed_der[..])
+        );
     }
 
     #[tokio::test]
