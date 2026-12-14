@@ -176,6 +176,7 @@ springboardservices = []
 mdns = ["dep:hkdf", "dep:hmac", "dep:sha2"]
 misagent = []
 mobile_image_mounter = ["dep:sha2"]
+mcinstall = []
 mobileactivationd = []
 mobilebackup2 = []
 wda = ["_serde_json", "tokio/time", "tokio/net", "tokio/rt"]
@@ -286,6 +287,7 @@ full = [
   "mdns",
   "misagent",
   "mobile_image_mounter",
+  "mcinstall",
   "mobileactivationd",
   "mobilebackup2",
   "wda",
