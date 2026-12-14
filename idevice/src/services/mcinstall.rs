@@ -97,6 +97,58 @@ fn request(request_type: &str) -> Dictionary {
     d
 }
 
+fn parse_profile_list(reply: &Dictionary) -> Result<Vec<InstalledProfile>, IdeviceError> {
+    let malformed =
+        |what: &str| IdeviceError::UnexpectedResponse(format!("GetProfileList: malformed {what}"));
+    let metadata = match reply.get("ProfileMetadata") {
+        None => None,
+        Some(v) => Some(
+            v.as_dictionary()
+                .ok_or_else(|| malformed("ProfileMetadata"))?,
+        ),
+    };
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(v) = reply.get("OrderedIdentifiers") {
+        for item in v
+            .as_array()
+            .ok_or_else(|| malformed("OrderedIdentifiers"))?
+        {
+            let id = item
+                .as_string()
+                .ok_or_else(|| malformed("OrderedIdentifiers entry"))?;
+            if !ids.iter().any(|i| i == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    if let Some(m) = metadata {
+        for key in m.keys() {
+            if !ids.iter().any(|i| i == key) {
+                ids.push(key.clone());
+            }
+        }
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let entry = metadata
+                .and_then(|m| m.get(&id))
+                .and_then(Value::as_dictionary);
+            let field = |k: &str| {
+                entry
+                    .and_then(|e| e.get(k))
+                    .and_then(Value::as_string)
+                    .map(str::to_string)
+            };
+            InstalledProfile {
+                uuid: field("PayloadUUID"),
+                payload_type: field("PayloadType"),
+                identifier: id,
+            }
+        })
+        .collect())
+}
+
 impl IdeviceService for MCInstallClient {
     fn service_name() -> std::borrow::Cow<'static, str> {
         obf!("com.apple.mobile.MCInstall")
@@ -119,7 +171,7 @@ impl MCInstallClient {
     }
 
     /// Builds a client over an arbitrary stream (test seam, e.g. `tokio::io::duplex`).
-    pub fn from_stream(stream: impl crate::ReadWrite + 'static) -> Self {
+    pub fn from_test_stream(stream: impl crate::ReadWrite + 'static) -> Self {
         Self::new(Idevice::new(Box::new(stream), "mcinstall-test"))
     }
 
@@ -140,7 +192,7 @@ impl MCInstallClient {
         self.call(request("HelloHostIdentifier")).await.map(|_| ())
     }
 
-    pub async fn flush(&mut self) -> Result<(), IdeviceError> {
+    pub async fn flush_config(&mut self) -> Result<(), IdeviceError> {
         self.call(request("Flush")).await.map(|_| ())
     }
 
@@ -168,36 +220,15 @@ impl MCInstallClient {
         self.call(req).await.map(|_| ())
     }
 
-    /// Lists installed profiles in device order. `uuid`/`payload_type` are
-    /// `None` when the metadata entry or field is absent.
+    /// Lists installed profiles: `OrderedIdentifiers` first (device order), then
+    /// any `ProfileMetadata` keys not already listed. Fails closed: a present
+    /// but malformed `OrderedIdentifiers`/`ProfileMetadata` (or a non-string
+    /// identifier) is an error, never an empty list, because callers use this
+    /// to refuse MDM-enrolled devices. `uuid`/`payload_type` are `None` when
+    /// absent from the metadata entry.
     pub async fn get_profile_list(&mut self) -> Result<Vec<InstalledProfile>, IdeviceError> {
         let reply = self.call(request("GetProfileList")).await?;
-        let metadata = reply.get("ProfileMetadata").and_then(Value::as_dictionary);
-        let ids = reply
-            .get("OrderedIdentifiers")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        Ok(ids
-            .iter()
-            .filter_map(Value::as_string)
-            .map(|id| {
-                let entry = metadata
-                    .and_then(|m| m.get(id))
-                    .and_then(Value::as_dictionary);
-                let field = |k: &str| {
-                    entry
-                        .and_then(|e| e.get(k))
-                        .and_then(Value::as_string)
-                        .map(str::to_string)
-                };
-                InstalledProfile {
-                    identifier: id.to_string(),
-                    uuid: field("PayloadUUID"),
-                    payload_type: field("PayloadType"),
-                }
-            })
-            .collect())
+        parse_profile_list(&reply)
     }
 
     pub async fn remove_profile(&mut self, identifier: &str) -> Result<(), IdeviceError> {
@@ -250,7 +281,7 @@ mod tests {
     async fn install_profile_frames_payload_be_length() {
         let (client_end, mut server) = tokio::io::duplex(64 * 1024);
         script_reply(&mut server, &ack()).await;
-        let mut client = MCInstallClient::from_stream(client_end);
+        let mut client = MCInstallClient::from_test_stream(client_end);
         client.add_profile(&[1, 2, 3, 4]).await.unwrap();
         let (n, req) = read_request(&mut server).await;
         assert!(n > 0);
@@ -268,7 +299,7 @@ mod tests {
     async fn set_cloud_configuration_wraps_dict() {
         let (client_end, mut server) = tokio::io::duplex(64 * 1024);
         script_reply(&mut server, &ack()).await;
-        let mut client = MCInstallClient::from_stream(client_end);
+        let mut client = MCInstallClient::from_test_stream(client_end);
         let cfg = dict(vec![("IsSupervised", true.into())]);
         client.set_cloud_configuration(cfg.clone()).await.unwrap();
         let (_, req) = read_request(&mut server).await;
@@ -322,7 +353,7 @@ mod tests {
             ("ProfileMetadata", Value::Dictionary(meta)),
         ]);
         script_reply(&mut server, &reply).await;
-        let mut client = MCInstallClient::from_stream(client_end);
+        let mut client = MCInstallClient::from_test_stream(client_end);
         let list = client.get_profile_list().await.unwrap();
         assert_eq!(
             list,
@@ -339,5 +370,70 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn get_profile_list_falls_back_to_metadata_when_ordered_absent() {
+        let (client_end, mut server) = tokio::io::duplex(64 * 1024);
+        let meta = dict(vec![(
+            "com.mdm",
+            Value::Dictionary(dict(vec![("PayloadUUID", "UUID-M".into())])),
+        )]);
+        let reply = dict(vec![
+            ("Status", "Acknowledged".into()),
+            ("ProfileMetadata", Value::Dictionary(meta)),
+        ]);
+        script_reply(&mut server, &reply).await;
+        let mut client = MCInstallClient::from_test_stream(client_end);
+        let list = client.get_profile_list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].identifier, "com.mdm");
+        assert_eq!(list[0].uuid.as_deref(), Some("UUID-M"));
+    }
+
+    #[tokio::test]
+    async fn get_profile_list_appends_unlisted_metadata_keys() {
+        let (client_end, mut server) = tokio::io::duplex(64 * 1024);
+        let meta = dict(vec![
+            ("com.a", Value::Dictionary(dict(vec![]))),
+            ("com.extra", Value::Dictionary(dict(vec![]))),
+        ]);
+        let reply = dict(vec![
+            ("Status", "Acknowledged".into()),
+            ("OrderedIdentifiers", Value::Array(vec!["com.a".into()])),
+            ("ProfileMetadata", Value::Dictionary(meta)),
+        ]);
+        script_reply(&mut server, &reply).await;
+        let mut client = MCInstallClient::from_test_stream(client_end);
+        let ids: Vec<_> = client
+            .get_profile_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.identifier)
+            .collect();
+        assert_eq!(ids, vec!["com.a", "com.extra"]);
+    }
+
+    #[tokio::test]
+    async fn get_profile_list_errors_when_ordered_not_array() {
+        let (client_end, mut server) = tokio::io::duplex(64 * 1024);
+        let reply = dict(vec![
+            ("Status", "Acknowledged".into()),
+            ("OrderedIdentifiers", "oops".into()),
+        ]);
+        script_reply(&mut server, &reply).await;
+        let mut client = MCInstallClient::from_test_stream(client_end);
+        assert!(client.get_profile_list().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_message_rejects_frame_over_8mib() {
+        let (client_end, mut server) = tokio::io::duplex(64 * 1024);
+        let too_big = (MAX_MESSAGE_LEN as u32 + 1).to_be_bytes();
+        server.write_all(&too_big).await.unwrap();
+        let mut idevice = Idevice::new(Box::new(client_end), "cap-test");
+        let err = read_message(&mut idevice).await.unwrap_err().to_string();
+        assert!(err.contains("exceeds"), "{err}");
     }
 }
