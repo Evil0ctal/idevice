@@ -314,19 +314,18 @@ impl MCInstallClient {
             .map_err(|_| IdeviceError::Timeout)??;
         tracing::debug!("MCInstall Escalate reply 1: {}", summarize_reply(&first));
 
-        let decisive = match tokio::time::timeout(second_timeout, read_message(&mut self.idevice))
-            .await
-        {
-            Ok(Ok(second)) => {
-                tracing::debug!("MCInstall Escalate reply 2: {}", summarize_reply(&second));
-                second
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                tracing::debug!("MCInstall Escalate: no second reply; using reply 1");
-                first
-            }
-        };
+        let decisive =
+            match tokio::time::timeout(second_timeout, read_message(&mut self.idevice)).await {
+                Ok(Ok(second)) => {
+                    tracing::debug!("MCInstall Escalate reply 2: {}", summarize_reply(&second));
+                    second
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    tracing::debug!("MCInstall Escalate: no second reply; using reply 1");
+                    first
+                }
+            };
         if is_cert_rejected(&decisive) {
             return Ok(());
         }
@@ -569,7 +568,11 @@ mod tests {
     async fn escalate_unsupervised_sends_zero_byte_cert_and_reads_two_replies() {
         let (client_end, mut server) = tokio::io::duplex(64 * 1024);
         // First reply: whatever the device sends initially (ignored per spec).
-        script_reply(&mut server, &dict(vec![("Status", "SomeIntermediate".into())])).await;
+        script_reply(
+            &mut server,
+            &dict(vec![("Status", "SomeIntermediate".into())]),
+        )
+        .await;
         // Second reply: the one that actually decides the outcome.
         script_reply(
             &mut server,
@@ -654,13 +657,15 @@ mod tests {
     #[tokio::test]
     async fn escalate_unsupervised_single_reply_does_not_hang() {
         // Real iOS 15.8.8 behaviour: exactly one reply.
-        run_escalate(vec![status("CertificateRejected")]).await.unwrap();
+        run_escalate(vec![status("CertificateRejected")])
+            .await
+            .unwrap();
         run_escalate(vec![status("Acknowledged")]).await.unwrap();
         // CertificateRejected carried in an ErrorChain is also swallowed.
-        let chain = Value::Array(vec![Value::Dictionary(dict(vec![(
-            "ErrorDomain",
-            "MCInstallErrorDomain".into(),
-        ), ("LocalizedDescription", "CertificateRejected".into())]))]);
+        let chain = Value::Array(vec![Value::Dictionary(dict(vec![
+            ("ErrorDomain", "MCInstallErrorDomain".into()),
+            ("LocalizedDescription", "CertificateRejected".into()),
+        ]))]);
         run_escalate(vec![dict(vec![
             ("Status", "Error".into()),
             ("ErrorChain", chain),
